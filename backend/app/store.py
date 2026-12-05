@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import sqlite3
 
+from app.delivery_seed import DELIVERY_SEED_ROWS
 from app.seed import SEED_ROWS
 
 
@@ -15,6 +16,7 @@ class Store:
         self.path = Path(os.environ.get("WORKBENCH_DB", "runtime/workbench.sqlite3"))
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.active = ContextVar("workbench_transaction", default=None)
+        seeds = {**SEED_ROWS, **DELIVERY_SEED_ROWS}
         with closing(self.connect()) as db, db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS modules (name TEXT PRIMARY KEY, records TEXT NOT NULL)"
@@ -23,7 +25,7 @@ class Store:
                 "INSERT OR IGNORE INTO modules VALUES (?,?)",
                 [
                     (name, json.dumps(rows, ensure_ascii=False))
-                    for name, rows in SEED_ROWS.items()
+                    for name, rows in seeds.items()
                 ],
             )
 
@@ -32,16 +34,30 @@ class Store:
 
     @contextmanager
     def edit(self, module):
+        with self.edit_many(module):
+            yield
+
+    @contextmanager
+    def edit_many(self, *modules):
+        """同一事务内读写多个模块，保证跨模块领用不会留下半条记录。"""
+        names = tuple(dict.fromkeys(modules))
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            records = self.read(db, module)
-            token = self.active.set((db, module, records))
+            records = {name: self.read(db, name) for name in names}
+            token = self.active.set((db, records))
             try:
-                yield
-                db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
-                )
+                yield records
+                for name, rows in records.items():
+                    encoded = json.dumps(rows, ensure_ascii=False)
+                    changed = db.execute(
+                        "UPDATE modules SET records=? WHERE name=?",
+                        (encoded, name),
+                    ).rowcount
+                    if not changed:
+                        db.execute(
+                            "INSERT INTO modules(name, records) VALUES (?, ?)",
+                            (name, encoded),
+                        )
             finally:
                 self.active.reset(token)
 
@@ -53,13 +69,16 @@ class Store:
         return json.loads(row[0]) if row else []
 
     def module_names(self):
+        """只返回工作台的十八个业务模块；交付凭条等内部台账不进入总览。"""
         return sorted(SEED_ROWS)
 
     def rows(self, module):
         active = self.active.get()
         if active:
-            db, current, records = active
-            return records if module == current else self.read(db, module)
+            db, records = active
+            if module in records:
+                return records[module]
+            return self.read(db, module)
         with closing(self.connect()) as db:
             return self.read(db, module)
 
@@ -69,10 +88,11 @@ class Store:
     def overview(self):
         with closing(self.connect()) as db:
             modules = []
-            for key, encoded in db.execute(
-                "SELECT name, records FROM modules ORDER BY name"
-            ):
-                rows = json.loads(encoded)
+            for key in self.module_names():
+                row = db.execute(
+                    "SELECT records FROM modules WHERE name=?", (key,)
+                ).fetchone()
+                rows = json.loads(row[0]) if row else []
                 modules.append(
                     dict(
                         name=key,

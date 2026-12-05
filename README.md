@@ -11,14 +11,17 @@
 .
 ├── frontend/                 Vue 3 + Vite + TypeScript 前端
 │   ├── src/views/WorkbenchView.vue|tsx  全部模块共享工作台
+│   ├── src/views/DeliveryView.vue       分段交付、领用与缺件回执
 │   ├── src/data/modules.ts              18个业务模块配置
 │   ├── src/api/              统一请求封装
 │   └── vite.config.ts        dev server 配置（open: false）
 ├── backend/                  FastAPI（Python） 后端
 │   ├── app/routers/resource.py  通用查询/导出/登记/动作接口
 │   ├── app/services/<key>.py    每个模块独立领域逻辑
+│   ├── app/services/delivery.py 分段交付：导出、补报、领用、缺件、签收
+│   ├── app/delivery_format.py   分段导出凭条排版（运行时与示例数据共用）
 │   ├── app/services/base.py     共享服务骨架
-│   └── app/store.py          内存数据仓库与示例数据
+│   └── app/store.py          持久化数据仓库与示例数据（含分段交付台账）
 ├── .gitignore
 └── docker-compose.yml
 ```
@@ -68,6 +71,37 @@ npm run dev
 | 违规记录 | `violate_record` | 查处档案 | 违规行为、违规地点、违规人员 |
 | 志愿者队伍 | `volunteer_team` | 志愿档案 | 队伍名称、负责人、队伍人数 |
 | 经费支出 | `fund_expend` | 经费台账 | 支出项目、资金来源、预算金额 |
+
+## 分段交付与工具领用
+
+`/delivery` 页面把“隔离带开设 → 装备保障 → 装备使用”串成一条可交付链路：
+
+- **分段导出**：只装本保障任务本次批准交付、同一火点的区段；跨火点同名区段（例如两个火点都叫“A段”）各出一份文件。
+- **导出号封存**：导出号生成后凭条内容不变，重新下载即当时的实测长度与工具；中断重试必须带同一个 `idempotency_key`，复用同一导出号，不会生成第二份内容或给同一条区段重复生成可领装备。
+- **补报**：导出断开后按 B段补报实测长度，并可在 B段新增一项“与A段共用”的工具；补报凭条挂在原交付批次下（`parent_export_no`）。
+- **办理号**：A段、B段各有办理号（`A-2026-0007-01`、`B-2026-0007-02`），A段已签出的工具挂在 A段办理号下，不可重新分配；B段的补报与缺件责任仍留在 B段办理号下。
+- **共用工具**：一件实物只发一次，先领者保管；另一段能查到“哪一步可推进、工具交给谁”，但不能重复领用，只能等协调或补件。
+- **领用与装备台账**：领用时按份额登记到“装备使用”模块，不重复创建同一工具档案。
+- **缺件回执**：回执会写回对应的隔离带开设记录（备注与跨模块引用），现场指挥能看到哪一段仍缺工具；补件到货后冲减缺件。
+- **签收存档**：签收后封存当时的长度与工具快照，仍可按导出号查询。
+
+接口（均为 `/api/delivery` 前缀）：
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/summary` | 保障任务、导出/补报凭条与统计 |
+| GET | `/fireline` | 隔离带视角：各区段仍缺哪些工具 |
+| POST | `/tasks/{id}/export` | 导出本任务批准区段（幂等） |
+| GET | `/documents/{doc_no}` | 凭条详情（封存内容） |
+| GET | `/documents/{doc_no}/receipt` | 下载凭条 CSV（带 `X-Receipt-Digest`） |
+| POST | `/documents/{doc_no}/supplements` | 补报实测长度 / 新增共用工具 |
+| POST | `/documents/{doc_no}/claims` | 按区段办理号登记领用 |
+| POST | `/documents/{doc_no}/shortages` | 缺件回执 |
+| POST | `/documents/{doc_no}/restock` | 补件到货 |
+| POST | `/documents/{doc_no}/sign` | 签收存档 |
+| GET | `/documents/{doc_no}/signature` | 按导出号查签收快照 |
+| GET | `/documents/{doc_no}/segments/{segment}?claimant=` | 查区段能推进到哪一步、共用工具保管人 |
+| GET | `/documents/{doc_no}/tools/{tool}?claimant=` | 查同一件工具交给谁、谁能新增领用 |
 
 ## 约定
 
